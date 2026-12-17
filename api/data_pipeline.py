@@ -18,6 +18,7 @@ from urllib.parse import urlparse, urlunparse, quote
 import requests
 from requests.exceptions import RequestException
 from api.utils.timing import log_duration
+from typing import Optional, Dict
 
 from api.tools.embedder import get_embedder
 
@@ -26,6 +27,69 @@ logger = logging.getLogger(__name__)
 
 # Maximum token limit for OpenAI embedding models
 MAX_EMBEDDING_TOKENS = 8192
+REPO_META_FILENAME = "repo_meta.json"
+
+
+def get_local_head(repo_path: str) -> Optional[str]:
+    """Return current HEAD commit of a local repo, or None on failure."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo_path, "rev-parse", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        return result.stdout.decode("utf-8").strip()
+    except Exception as e:
+        logger.warning(f"Unable to read local HEAD for {repo_path}: {e}")
+        return None
+
+
+def get_remote_head(repo_url: str, repo_type: str = None, access_token: str = None) -> Optional[str]:
+    """Return remote HEAD commit for repo_url, or None on failure."""
+    try:
+        clone_url = repo_url
+        if access_token:
+            parsed = urlparse(repo_url)
+            if repo_type == "gitlab":
+                clone_url = urlunparse((parsed.scheme, f"oauth2:{access_token}@{parsed.netloc}", parsed.path, '', '', ''))
+            elif repo_type == "bitbucket":
+                clone_url = urlunparse((parsed.scheme, f"x-token-auth:{access_token}@{parsed.netloc}", parsed.path, '', '', ''))
+            else:
+                clone_url = urlunparse((parsed.scheme, f"{access_token}@{parsed.netloc}", parsed.path, '', '', ''))
+        result = subprocess.run(
+            ["git", "ls-remote", clone_url, "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        stdout = result.stdout.decode("utf-8").strip()
+        if stdout:
+            return stdout.split()[0]
+    except Exception as e:
+        logger.warning(f"Unable to read remote HEAD for {repo_url}: {e}")
+    return None
+
+
+def read_repo_meta(repo_dir: str) -> Optional[Dict]:
+    meta_path = os.path.join(repo_dir, REPO_META_FILENAME)
+    if not os.path.exists(meta_path):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        logger.warning(f"Failed to read repo meta {meta_path}: {e}")
+        return None
+
+
+def write_repo_meta(repo_dir: str, meta: Dict) -> None:
+    meta_path = os.path.join(repo_dir, REPO_META_FILENAME)
+    try:
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+    except Exception as e:
+        logger.warning(f"Failed to write repo meta {meta_path}: {e}")
 
 def count_tokens(text: str, embedder_type: str = None, is_ollama_embedder: bool = None) -> int:
     """
@@ -831,9 +895,44 @@ class DatabaseManager:
                 gcs_repo_obj = f"{cache_prefix}/{repo_name}/repo.tgz"
                 gcs_db_obj = f"{cache_prefix}/{repo_name}/db.pkl"
 
+            # Validate freshness: compare remote HEAD vs local (or cached) HEAD
+            remote_head = get_remote_head(repo_url_or_path, repo_type, access_token) if repo_url_or_path.startswith("http") else None
+            local_head = get_local_head(save_repo_dir)
+            meta = read_repo_meta(save_repo_dir) or {}
+            meta_head = meta.get("head")
+            db_stale = False
+            # If remote differs from local/meta, refresh clone and mark db stale
+            if remote_head and remote_head not in (local_head, meta_head):
+                logger.info(f"Remote HEAD changed ({remote_head} != {local_head or meta_head}); refreshing repo at {save_repo_dir}")
+                shutil.rmtree(save_repo_dir, ignore_errors=True)
+                os.makedirs(save_repo_dir, exist_ok=True)
+                download_repo(repo_url_or_path, save_repo_dir, repo_type, access_token)
+                local_head = remote_head
+                db_stale = True
+
+            # If we still don't have a repo (e.g., cache restored but no HEAD), ensure clone
+            if not local_head and not (os.path.exists(save_repo_dir) and os.listdir(save_repo_dir)):
+                download_repo(repo_url_or_path, save_repo_dir, repo_type, access_token)
+                local_head = get_local_head(save_repo_dir)
+
+            # Write metadata
+            write_repo_meta(save_repo_dir, {
+                "repo_url": repo_url_or_path,
+                "repo_type": repo_type,
+                "head": local_head,
+            })
+
             save_db_file = os.path.join(root_path, "databases", f"{repo_name}.pkl")
             os.makedirs(save_repo_dir, exist_ok=True)
             os.makedirs(os.path.dirname(save_db_file), exist_ok=True)
+
+            # Invalidate DB if stale
+            if db_stale and os.path.exists(save_db_file):
+                try:
+                    os.remove(save_db_file)
+                    logger.info(f"Removed stale embedding DB at {save_db_file}")
+                except Exception as e:
+                    logger.warning(f"Failed to remove stale DB {save_db_file}: {e}")
 
             self.repo_paths = {
                 "save_repo_dir": save_repo_dir,

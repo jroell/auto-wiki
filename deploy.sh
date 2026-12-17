@@ -19,6 +19,10 @@ if [[ -n "${REDIS_URL:-}" ]]; then BACKEND_ENV_VARS+=(REDIS_URL=${REDIS_URL}); f
 if [[ -n "${MAX_JOB_WORKERS:-}" ]]; then BACKEND_ENV_VARS+=(MAX_JOB_WORKERS=${MAX_JOB_WORKERS}); fi
 if [[ -n "${CACHE_BUCKET:-}" ]]; then BACKEND_ENV_VARS+=(CACHE_BUCKET=${CACHE_BUCKET}); fi
 if [[ -n "${CACHE_PREFIX:-}" ]]; then BACKEND_ENV_VARS+=(CACHE_PREFIX=${CACHE_PREFIX}); fi
+if [[ -n "${WIKI_CACHE_BUCKET:-}" ]]; then BACKEND_ENV_VARS+=(WIKI_CACHE_BUCKET=${WIKI_CACHE_BUCKET}); fi
+if [[ -n "${WIKI_CACHE_PREFIX:-}" ]]; then BACKEND_ENV_VARS+=(WIKI_CACHE_PREFIX=${WIKI_CACHE_PREFIX}); fi
+if [[ -n "${JOB_STORE_GCS_BUCKET:-}" ]]; then BACKEND_ENV_VARS+=(JOB_STORE_GCS_BUCKET=${JOB_STORE_GCS_BUCKET}); fi
+if [[ -n "${JOB_STORE_GCS_OBJECT:-}" ]]; then BACKEND_ENV_VARS+=(JOB_STORE_GCS_OBJECT=${JOB_STORE_GCS_OBJECT}); fi
 
 # Secrets (optional) - set envs directly or provide SECRET_* values to bind from Secret Manager
 SECRET_FLAGS=()

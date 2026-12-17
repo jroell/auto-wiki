@@ -1,5 +1,6 @@
 import os
 import logging
+import tempfile
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -15,6 +16,7 @@ from api.job_manager import job_manager, JobStatus
 
 # Configure logging
 from api.logging_config import setup_logging
+from api.gcs_cache import gcs_copy, gcs_download, gcs_exists, resolve_cache_bucket, resolve_cache_prefix
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -441,15 +443,36 @@ app.add_websocket_route("/ws/chat", handle_websocket_chat)
 
 WIKI_CACHE_DIR = os.path.join(get_adalflow_default_root_path(), "wikicache")
 os.makedirs(WIKI_CACHE_DIR, exist_ok=True)
+# Persisted cache in GCS if configured
+WIKI_CACHE_BUCKET = os.getenv("WIKI_CACHE_BUCKET") or resolve_cache_bucket()
+WIKI_CACHE_PREFIX = os.getenv("WIKI_CACHE_PREFIX", "autowiki/wikicache")
 
 def get_wiki_cache_path(owner: str, repo: str, repo_type: str, language: str) -> str:
     """Generates the file path for a given wiki cache."""
     filename = f"autowiki_cache_{repo_type}_{owner}_{repo}_{language}.json"
     return os.path.join(WIKI_CACHE_DIR, filename)
 
+def get_wiki_cache_object(owner: str, repo: str, repo_type: str, language: str) -> str:
+    """Object path in GCS for a wiki cache file."""
+    filename = f"autowiki_cache_{repo_type}_{owner}_{repo}_{language}.json"
+    return f"{WIKI_CACHE_PREFIX.rstrip('/')}/{filename}"
+
 async def read_wiki_cache(owner: str, repo: str, repo_type: str, language: str) -> Optional[WikiCacheData]:
     """Reads wiki cache data from the file system."""
     cache_path = get_wiki_cache_path(owner, repo, repo_type, language)
+    # Try GCS first if configured
+    if WIKI_CACHE_BUCKET:
+        gcs_object = get_wiki_cache_object(owner, repo, repo_type, language)
+        try:
+            if gcs_exists(WIKI_CACHE_BUCKET, gcs_object):
+                with tempfile.NamedTemporaryFile(mode="w+b", delete=True) as tmp:
+                    gcs_download(WIKI_CACHE_BUCKET, gcs_object, tmp.name)
+                    tmp.seek(0)
+                    data = json.load(tmp)
+                    return WikiCacheData(**data)
+        except Exception as e:
+            logger.warning(f"Failed to read wiki cache from GCS gs://{WIKI_CACHE_BUCKET}/{gcs_object}: {e}")
+
     if os.path.exists(cache_path):
         try:
             with open(cache_path, 'r', encoding='utf-8') as f:
@@ -485,6 +508,16 @@ async def save_wiki_cache(data: WikiCacheRequest) -> bool:
         with open(cache_path, 'w', encoding='utf-8') as f:
             json.dump(payload.model_dump(), f, indent=2)
         logger.info(f"Wiki cache successfully saved to {cache_path}")
+
+        # Upload to GCS if configured
+        if WIKI_CACHE_BUCKET:
+            gcs_object = get_wiki_cache_object(data.repo.owner, data.repo.repo, data.repo.type, data.language)
+            try:
+                gcs_copy(cache_path, WIKI_CACHE_BUCKET, gcs_object)
+                logger.info(f"Wiki cache uploaded to gs://{WIKI_CACHE_BUCKET}/{gcs_object}")
+            except Exception as e:
+                logger.warning(f"Failed to upload wiki cache to GCS: {e}")
+
         return True
     except IOError as e:
         logger.error(f"IOError saving wiki cache to {cache_path}: {e.strerror} (errno: {e.errno})", exc_info=True)
@@ -566,13 +599,24 @@ async def delete_wiki_cache(
         try:
             os.remove(cache_path)
             logger.info(f"Successfully deleted wiki cache: {cache_path}")
-            return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
         except Exception as e:
             logger.error(f"Error deleting wiki cache {cache_path}: {e}")
             raise HTTPException(status_code=500, detail=f"Failed to delete wiki cache: {str(e)}")
     else:
-        logger.warning(f"Wiki cache not found, cannot delete: {cache_path}")
-        raise HTTPException(status_code=404, detail="Wiki cache not found")
+        logger.warning(f"Wiki cache not found locally, cannot delete: {cache_path}")
+
+    # Delete from GCS if configured
+    if WIKI_CACHE_BUCKET:
+        gcs_object = get_wiki_cache_object(owner, repo, repo_type, language)
+        try:
+            if gcs_exists(WIKI_CACHE_BUCKET, gcs_object):
+                from google.cloud import storage  # type: ignore
+                storage.Client().bucket(WIKI_CACHE_BUCKET).blob(gcs_object).delete()
+                logger.info(f"Deleted wiki cache from GCS: gs://{WIKI_CACHE_BUCKET}/{gcs_object}")
+        except Exception as e:
+            logger.warning(f"Failed to delete wiki cache from GCS: {e}")
+
+    return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
 
 @app.get("/health")
 async def health_check():
@@ -705,7 +749,7 @@ def _normalize_list(value: Optional[List[str]]) -> Optional[List[str]]:
     return normalized or None
 
 
-def _run_repo_job(job_obj, metadata: Dict[str, Any]):
+def _run_repo_job(job_obj):
     from api.rag import RAG
 
     def progress(step: str):
@@ -713,6 +757,7 @@ def _run_repo_job(job_obj, metadata: Dict[str, Any]):
 
     progress("initializing")
 
+    metadata = job_obj.metadata or {}
     provider = metadata.get("provider") or configs.get("default_provider", "google")
     model = metadata.get("model") or configs["providers"].get(provider, {}).get("default_model")
     excluded_dirs = metadata.get("excluded_dirs")
@@ -753,11 +798,13 @@ async def create_job(request: JobCreateRequest):
         "included_files": _normalize_list(request.included_files),
     }
 
-    def task(job_obj):
-        return _run_repo_job(job_obj, metadata)
-
-    job = job_manager.create_job(request.repo_url, request.type, metadata, task)
+    job = job_manager.create_job(request.repo_url, request.type, metadata, task_name="repo_ingest")
     return job.to_dict()
+
+
+# Register task handlers once at import time and resume any interrupted work
+job_manager.register_task("repo_ingest", _run_repo_job)
+job_manager.resume_incomplete_jobs()
 
 
 @app.get("/api/jobs")
@@ -768,6 +815,14 @@ async def list_jobs():
 @app.get("/api/jobs/{job_id}")
 async def get_job(job_id: str):
     job = job_manager.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+@app.post("/api/jobs/{job_id}/retry")
+async def retry_job(job_id: str):
+    job = job_manager.retry_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     return job
